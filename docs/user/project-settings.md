@@ -55,6 +55,9 @@ Create and manage scheduled tasks in **Settings → Scheduled tasks** (web, desk
 - **Schedules**: Recurring fixed-time schedules use the target environment's time zone. **Once** uses your local time zone (runs on reconnect if offline).
 - **Destination**: Choose **New thread each run**, **One thread (continue conversation)**, or **One thread (fresh session each run)**. Deleting a target thread deletes tasks bound to it; archiving a target thread causes runs to fail (settle it instead).
 - **Controls**: Edit, pause, resume, run now (except webhook tasks), or delete from the list.
+- **Run status**: **Dispatching** sends the message, **dispatched** means it was accepted or queued, and **running** includes a run waiting for input or approval. Only a destination run that completes is **succeeded**. Provider errors (including usage limits and capacity errors) are **failed**; interrupted, cancelled, or rolled-back runs are **cancelled**. **Unknown** means the run can't be verified, not that it succeeded. Status reconciles from durable run state on startup and every five seconds, even for paused tasks, and a newer invocation replaces the shown outcome. Older dispatch successes with no linked message show as **unknown**.
+- **Run count and next run** advance when dispatch finishes, not when the agent completes. Webhook acceptance, replay protection, coalescing, and delivery history describe dispatch too; a downstream failure doesn't release a replay key.
+- **No automatic replay**: Failed, cancelled, and unknown runs may already have changed files, so they aren't retried. Check the destination thread and retry by hand if needed; later runs still follow the schedule.
 
 ### Webhook automations
 
