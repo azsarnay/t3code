@@ -363,15 +363,19 @@ function deliveryOutcomeVariant(outcome: string) {
 
 const RUN_STATUS_LABELS: Record<ScheduledTask["lastRunStatus"], string | Msg> = {
   never: msg("Never run"),
+  dispatching: msg({ context: "scheduled task run status" })`Dispatching`,
+  dispatched: msg({ context: "scheduled task run status" })`Dispatched`,
   running: msg({ context: "scheduled task run status" })`Running`,
   succeeded: msg("Succeeded"),
   failed: msg({ context: "scheduled task run status" })`Failed`,
+  cancelled: msg({ context: "scheduled task run status" })`Cancelled`,
+  unknown: msg({ context: "scheduled task run status" })`Unknown`,
 };
 
 function statusVariant(status: ScheduledTask["lastRunStatus"]) {
   if (status === "failed") return "error";
   if (status === "succeeded") return "success";
-  if (status === "running") return "info";
+  if (status === "running" || status === "dispatching" || status === "dispatched") return "info";
   return "outline";
 }
 

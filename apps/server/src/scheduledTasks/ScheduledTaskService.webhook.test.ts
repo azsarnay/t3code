@@ -788,7 +788,7 @@ it.effect("start failures release both replay keys and relay claims for redelive
         );
         assert.equal(retry._tag === "accepted" && retry.outcome, "accepted");
         yield* Queue.take(launches);
-        assert.equal((yield* service.list()).tasks[0]!.lastRunStatus, "succeeded");
+        assert.equal((yield* service.list()).tasks[0]!.lastRunStatus, "dispatched");
       }),
     { failLaunches: { remaining: 1 } },
   ),
