@@ -172,6 +172,7 @@ export const make = Effect.gen(function* () {
         ? { endpoint: `${url.origin}${url.pathname}` }
         : {}),
       checkedAt,
+      ...(config.accountNames ? { accountNames: config.accountNames } : {}),
     } as const;
     const managementKey = yield* readManagementKey(config);
     if (config.kind === "http") {

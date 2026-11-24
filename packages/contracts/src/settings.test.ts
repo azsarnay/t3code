@@ -75,6 +75,30 @@ describe("storage cleanup settings", () => {
   });
 });
 
+it("decodes hub account names and drops a malformed map without dropping the hub or other settings", () => {
+  const hub = { kind: "cliproxy", url: "http://hub.example:8318" };
+  const accountNames = {
+    "user-a@example.com": { displayName: "Work", accentColor: "#3b82f6" },
+    "user-b@example.com": { displayName: "Personal" },
+  };
+  const decodedHub = (raw: unknown) =>
+    Object.values(decodeServerSettings({ usageLimitSources: { hub: raw } }).usageLimitSources)[0];
+  expect(decodedHub({ ...hub, accountNames })?.accountNames).toEqual(accountNames);
+  for (const malformed of [
+    { "user-a@example.com": "Work" },
+    { "user-a@example.com": { displayName: " " } },
+    { "user-a@example.com": { displayName: "Work", accentColor: "" } },
+  ]) {
+    const settings = decodeServerSettings({
+      worktreesDirectory: "/work",
+      usageLimitSources: { hub: { ...hub, accountNames: malformed } },
+    });
+    expect(settings.worktreesDirectory).toBe("/work");
+    expect(decodedHub({ ...hub, accountNames: malformed })).toMatchObject({ url: hub.url });
+    expect(decodedHub({ ...hub, accountNames: malformed })?.accountNames).toBeUndefined();
+  }
+});
+
 describe("ServerSettings secret providers", () => {
   it("stores a provider environment secret reference in a layout older builds still decode", () => {
     const providerInstances = (secret: unknown) => ({
