@@ -106,6 +106,16 @@ export const HttpQuotaResponse = Schema.Struct({
   accounts: Schema.Array(HttpQuotaAccount),
 });
 
+export const UsageLimitAccountName = Schema.Struct({
+  displayName: TrimmedNonEmptyString,
+  accentColor: Schema.optional(TrimmedNonEmptyString),
+});
+export type UsageLimitAccountName = typeof UsageLimitAccountName.Type;
+
+/** Keyed by account email; matched without regard to case or surrounding spaces. */
+export const UsageLimitAccountNames = Schema.Record(Schema.String, UsageLimitAccountName);
+export type UsageLimitAccountNames = typeof UsageLimitAccountNames.Type;
+
 export const UsageLimitSourceSnapshot = Schema.Struct({
   id: UsageLimitSourceId,
   kind: Schema.Literals(["cliproxy", "http"]),
@@ -119,6 +129,7 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
   /** Hub provider names of enabled accounts that T3 Code cannot read. */
   unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  accountNames: Schema.optional(UsageLimitAccountNames),
   error: Schema.optional(TrimmedNonEmptyString),
 });
 export type UsageLimitSourceSnapshot = typeof UsageLimitSourceSnapshot.Type;
