@@ -42,7 +42,7 @@ if [ "$DRY" = 1 ]; then echo "would build $V from carry ${SRC:0:10} (rebase onto
 
 fail() {   # fail "<card title after the tag>" "<what went wrong>"
   echo "$KEY failed" > "$STATE/last"
-  python3 - "$DIR" "$REPO" "$TAG" "$LAG" "$1" "$2
+  python3 - "$DIR" "$CARRY_WT" "$TAG" "$LAG" "$1" "$2
 
 \`carry\` (${SRC:0:10}) did not move and T3 was not touched. Log: $LOG
 
