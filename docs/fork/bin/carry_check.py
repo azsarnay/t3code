@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Rebase a copy of `carry` onto the newest upstream nightly, test it, and file one card.
+"""Rebase a copy of `carry` onto the newest upstream nightly, test it, and queue the carry.
 
 Fetches upstream tags and origin. Refuses when `carry` does not hold the nightly the running
-T3 build is on, and warns when `carry` and `origin/carry` differ. When a nightly newer than
-carry's base exists and no card for it is in the taskboard queue or its Archive, rebases a detached copy of carry in a throwaway
-worktree, runs step 3 of docs/fork/CARRY.md under `nice -n 15`, records `git range-diff`,
-and files a card with the result. It never moves `carry`, pushes, builds or swaps T3.
-The card is parked as needs-input with a question open, so no watcher hands it to an agent.
+T3 build is on. Prints a lag line (how far `carry` is behind the newest nightly, and whether
+the fork's `carry` matches the local one) and writes it to `<state>/lag.txt` on every run.
+When a nightly newer than carry's base exists and no carry card is open in the taskboard
+queue, rebases a detached copy of carry in a throwaway worktree, runs step 3 of
+docs/fork/CARRY.md under `nice -n 15` when the rebase is clean, records `git range-diff`,
+and files a queued work card that carries `carry` onto the nightly (rebase, conflicts,
+checks) through the `assistant:t3code-carry` agent. With a carry card already open,
+a newer nightly is noted on that card as its new target instead of filing a second one.
+The check itself never moves `carry`, pushes, builds or swaps T3. Once `carry` holds the
+nightly, carry_auto.sh builds it and carry_swap.sh swaps it in and pushes it to the fork.
+The daily timer runs carry_auto.sh, which files its failures through `queue_carry` here.
 """
 
 import argparse
+import datetime
 import fcntl
 import json
 import os
@@ -48,17 +55,31 @@ def git(repo, *args, check=True):
     return r.stdout.strip()
 
 
-def title_prefix(tag):
-    return f"t3code nightly {tag}"
+TITLE = "t3code carry onto"
 
 
-def filed(queue, tag):
-    """The card already filed for TAG in QUEUE or its Archive, else None."""
-    heading = re.compile(rf"^# {re.escape(title_prefix(tag))}[: ]", re.M)
-    for p in [*queue.glob("*.md"), *(queue / "Archive").glob("*.md")]:
-        if heading.search(p.read_text(encoding="utf-8", errors="replace")):
-            return p
-    return None
+def open_card(queue):
+    """The carry card still open (not done) in QUEUE, as (path, text), else (None, "")."""
+    heading = re.compile(rf"^# {re.escape(TITLE)} ", re.M)
+    for p in sorted(queue.glob("*.md")):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if heading.search(text) and not re.search(r"^status: done\s*$", text, re.M):
+            return p, text
+    return None, ""
+
+
+def target(tag):
+    """The card line naming the nightly to carry onto; a newer nightly's note repeats it."""
+    return f"Target: `{tag}`"
+
+
+def tag_date(tag):
+    """The build date in a `v0.1.10-nightly.20261112.4580` tag, else None."""
+    m = re.search(r"-nightly\.(\d{8})\.", tag)
+    try:
+        return datetime.datetime.strptime(m[1], "%Y%m%d").date() if m else None
+    except ValueError:
+        return None
 
 
 def rebase(wt, tag):
@@ -143,33 +164,59 @@ def origin_warning(repo, carry):
     return ""
 
 
-def card(tag, base, carry, conflicts, failures, range_diff, logs, warning=""):
-    """A report of the result only: the card must not read as work for an agent."""
-    prefix = title_prefix(tag)
-    head = (f"Upstream nightly `{tag}` is out. `carry` ({carry[:10]}) is on `{base}`. "
-            f"The carry check rebased a detached copy of carry onto it in a throwaway "
-            f"worktree; `carry` itself did not move. Logs: {logs}")
+def lag_line(repo, carry, base, tag, warning):
+    """How far `carry` is behind TAG, in the nightlies' days and upstream commits, and
+    whether the fork's `carry` matches."""
+    fork = warning.removeprefix("warning: ") if warning else \
+        "The fork's `carry` matches the local one."
+    if base == tag:
+        return f"lag: `carry` ({carry[:10]}) is on the newest nightly `{tag}`. {fork}"
+    commits = git(repo, "rev-list", "--count", f"{carry}..{tag}")
+    old, new = tag_date(base), tag_date(tag)
+    days = f"{(new - old).days} days and " if old and new else ""
+    return (f"lag: `carry` ({carry[:10]}) is on `{base}`, {days}{commits} upstream commits "
+            f"behind the newest nightly `{tag}`. {fork}")
+
+
+# What the card's run does; docs/fork/CARRY.md and the agent hold the steps themselves.
+WORK = """\
+## What to do
+
+Hand this card to the `assistant:t3code-carry` agent, on this machine, with the clone
+`{repo}`, for `docs/fork/CARRY.md` steps 1 to 3 on `carry` only: rebase `carry` onto the
+target nightly (the newest one when it runs; a newer target may be noted under Progress),
+resolve every conflict, and run the checks. Have it stop there, with no build and no swap
+time: once `carry` holds the nightly, the next `carry_auto.sh` run (06:30) builds it, and
+`carry_swap.sh` installs it in a quiet night hour and pushes `carry` to the fork.
+
+Close the card with the agent's report when `carry` holds the target. When the agent stops
+instead (a conflict it cannot resolve with the fix kept, a failing check), park the card for
+the owner with that report; nothing else here needs them.
+
+Never push to `upstream`, and never push to the fork from this card's run.
+"""
+
+
+def card(tag, base, carry, conflicts, failures, range_diff, logs, repo, lag, warning=""):
+    """A queued work card that carries `carry` onto TAG, starting from the trial's result."""
+    head = (f"{target(tag)}\n\n{lag}\n\nThe carry check rebased a detached copy of `carry` "
+            f"({carry[:10]}, on `{base}`) onto `{tag}` in a throwaway worktree; `carry` itself "
+            f"did not move. Logs: {logs}")
     if warning:
         head += f"\n\n{warning}"
+    work = WORK.format(repo=repo)
     if conflicts:
         files = "\n".join(f"- `{f}`" for f in conflicts)
-        return (f"{prefix}: carry rebase conflicts\n{head}\n\n"
-                f"The rebase stopped on these files (rerere had no resolution):\n{files}")
+        return (f"{TITLE} {tag}: resolve the rebase conflicts\n{head}\n\n"
+                f"The trial rebase stopped on these files (rerere had no resolution):\n"
+                f"{files}\n\n{work}")
     rd = f"`git range-diff {base}..carry {tag}..<rebased>`:\n{fence(range_diff)}"
     if failures:
         parts = "\n\n".join(f"`{cmd}` failed:\n{fence(tail)}" for cmd, tail in failures)
-        return f"{prefix}: carry checks fail\n{head}\n\n{rd}\n\nCARRY.md step 3:\n\n{parts}"
-    return (f"{prefix} rebases and passes with the carry commits\n{head}\n\n{rd}\n\n"
-            f"CARRY.md step 3 passed on the rebased copy.")
-
-
-# Parks the card for the owner: a needs-input card with a question open is never dispatched.
-QUESTION = {"questions": [{
-    "id": "close", "text": "This is a report from the carry check. Close it?",
-    "options": [
-        {"label": "Close it", "recommended": True,
-         "description": "the owner updates carry by hand when they choose to"},
-        {"label": "Close it and skip this nightly"}]}]}
+        return (f"{TITLE} {tag}: rebase it; the trial checks failed\n{head}\n\n{rd}"
+                f"\n\nCARRY.md step 3 on the trial rebase:\n\n{parts}\n\n{work}")
+    return (f"{TITLE} {tag}: apply the clean rebase\n{head}\n\n{rd}\n\n"
+            f"CARRY.md step 3 passed on the trial rebase.\n\n{work}")
 
 
 def taskboard(cmd, *args, stdin):
@@ -178,6 +225,35 @@ def taskboard(cmd, *args, stdin):
     if r.returncode:
         raise SystemExit(f"taskboard.py {args[0]} failed:\n{r.stderr.strip()}")
     return r.stdout.strip()
+
+
+def note_open(tb, queue, tag, lag):
+    """The open carry card, after noting TAG on it as the new target when it names another;
+    None when no carry card is open."""
+    held, text = open_card(queue)
+    if not held:
+        return None
+    if target(tag) in text:
+        print(f"the open carry card {held} already targets {tag}")
+    else:
+        taskboard(tb, "note", str(held), "--stdin",
+                  stdin=f"{target(tag)}, a newer nightly: carry onto it instead.\n{lag}")
+        print(f"{tag} noted on the open carry card {held}")
+    return held
+
+
+def file_card(tb, queue, body):
+    path = taskboard(tb, "add", "--dir", str(queue), "--priority", "medium",
+                     "--stdin", stdin=body).removeprefix("queued: ")
+    print(f"filed {path} (queued)")
+
+
+def queue_carry(tb, repo, tag, lag, what, details):
+    """carry_auto.sh's failure: note TAG on the open carry card, or file a queued one."""
+    queue = default_queue(tb)
+    if not note_open(tb, queue, tag, lag):
+        file_card(tb, queue, f"{TITLE} {tag}: {what}\n{target(tag)}\n\n{lag}\n\n{details}"
+                             f"\n\n{WORK.format(repo=repo)}")
 
 
 def main(argv=None):
@@ -243,13 +319,15 @@ def locked_check(a):
     if git(a.repo, "merge-base", "--is-ancestor", running, carry, check=False).returncode:
         raise SystemExit(f"`carry` ({carry[:10]}) in {a.repo} is on {base}, but T3 runs "
                          f"{version}, on {running}: this carry is stale, not the one installed")
-    if (warning := origin_warning(a.repo, carry)):
-        print(warning)
-    if git(a.repo, "merge-base", "--is-ancestor", tag, carry, check=False).returncode == 0:
+    warning = origin_warning(a.repo, carry)
+    current = git(a.repo, "merge-base", "--is-ancestor", tag, carry, check=False).returncode == 0
+    lag = lag_line(a.repo, carry, tag if current else base, tag, warning)
+    print(lag)
+    (a.state / "lag.txt").write_text(lag + "\n")
+    if current:
         print(f"carry is already on {tag}: nothing to check")
         return 0
-    if (held := filed(a.queue, tag)):
-        print(f"{tag} already filed: {held}")
+    if note_open(a.taskboard, a.queue, tag, lag):
         return 0
 
     logs, wt = a.state / tag, a.work_root / tag
@@ -270,15 +348,9 @@ def locked_check(a):
         git(a.repo, "worktree", "remove", "--force", str(wt), check=False)
         git(a.repo, "worktree", "prune")
 
-    body = card(tag, base, carry, conflicts, failures, range_diff, logs, warning)
+    body = card(tag, base, carry, conflicts, failures, range_diff, logs, a.repo, lag, warning)
     (logs / "card.md").write_text(body + "\n")
-    # shortcut: `add` only writes queued cards, so the card is queued for the moment
-    # before `ask` parks it; a taskboard verb that files straight to needs-input would close it
-    path = taskboard(a.taskboard, "add", "--dir", str(a.queue), "--priority", "medium",
-                     "--stdin", stdin=body).removeprefix("queued: ")
-    taskboard(a.taskboard, "status", path, "started", stdin="")
-    taskboard(a.taskboard, "ask", path, "--stdin", stdin=json.dumps(QUESTION))
-    print(f"filed {path} (needs-input)")
+    file_card(a.taskboard, a.queue, body)
     return 0
 
 
