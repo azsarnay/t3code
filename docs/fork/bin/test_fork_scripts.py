@@ -72,10 +72,12 @@ def init(path):
     return path
 
 
-def assert_work_card(test, card, tag="v0.1.0-nightly.2"):
+def assert_work_card(test, card, checkout, tag="v0.1.0-nightly.2"):
     """Queued with no question, so the watcher works it. The body hands the rebase to the
-    agent and leaves the build, the swap and the push to the fork to the timers."""
+    agent, in CHECKOUT (where `carry` is checked out), and leaves the build, the swap and the
+    push to the fork to the timers."""
     text = card.read_text()
+    test.assertIn(f"in the checkout `{checkout}`, which has `carry` checked out", text)
     test.assertIn("status: queued", text)
     test.assertNotIn("## Needs from you", text)
     test.assertNotIn("Close it", text)
@@ -174,7 +176,7 @@ class CarryCheckTest(unittest.TestCase):
         self.assertEqual(git(f.repo, "branch", "--format=%(refname:short)"), "carry")
 
     def assert_work_card(self, f, card, tag="v0.1.0-nightly.2"):
-        assert_work_card(self, card, tag)
+        assert_work_card(self, card, os.path.realpath(f.repo), tag)
 
     def test_clean_rebase_queues_one_card_that_applies_it(self):
         f = Fixture(self.tmp.name)
@@ -193,6 +195,29 @@ class CarryCheckTest(unittest.TestCase):
         self.assertEqual((code, f.cards()), (0, [card]))
         self.assertIn("already targets v0.1.0-nightly.2", out)
         self.assertNotIn("## Progress", card.read_text())
+
+    def test_card_names_the_worktree_that_has_carry(self):
+        f = Fixture(self.tmp.name)
+        git(f.repo, "switch", "-q", "--detach")
+        wt = Path(os.path.realpath(f.root)) / "carry-wt"
+        git(f.repo, "worktree", "add", "-q", str(wt), "carry")
+        code, out = f.run()
+        self.assertEqual(code, 0, out)
+        [card] = f.cards()
+        assert_work_card(self, card, wt)
+        self.assertNotIn(f"`{f.repo}`", card.read_text())
+
+    def test_only_the_title_and_frontmatter_mark_an_open_carry_card(self):
+        f = Fixture(self.tmp.name)
+        (f.queue / "a-quotes.md").write_text(
+            "---\nstatus: queued\n---\n\n# Look at this card\n\n"
+            "# t3code carry onto v0.1.0-nightly.2: resolve the rebase conflicts\n")
+        (f.queue / "b-open.md").write_text(
+            "---\nstatus: started\n---\n\n# t3code carry onto v0.1.0-nightly.1: x\n\n"
+            "status: done\n")
+        self.assertEqual(carry_check.open_card(f.queue)[0], f.queue / "b-open.md")
+        (f.queue / "b-open.md").write_text("---\nstatus: done\n---\n\n# t3code carry onto v1: x\n")
+        self.assertEqual(carry_check.open_card(f.queue), (None, ""))
 
     def test_done_card_does_not_hold_the_next_one(self):
         f = Fixture(self.tmp.name)
@@ -475,7 +500,8 @@ class AutoFixture(Fixture):
             (scripts / src.name).write_text(src.read_text())
             (scripts / src.name).chmod(0o755)
         (scripts / "carry_build.sh").write_text(BUILD_STUB)
-        (personal / "t3code-carry").symlink_to(self.root / "carry-wt")
+        self.carry_wt = personal / "t3code-carry"
+        self.carry_wt.symlink_to(self.root / "carry-wt")
         self.script = scripts / "carry_auto.sh"
         (self.home / ".local/bin").mkdir(parents=True)
         (self.home / ".local/bin/zplug").write_text(ZPLUG_STUB)
@@ -517,7 +543,7 @@ class CarryAutoTest(unittest.TestCase):
         text = card.read_text()
         self.assertIn("# t3code carry onto v0.1.0-nightly.2: resolve the rebase conflicts", text)
         self.assertIn("app.txt", text)
-        assert_work_card(self, card)
+        assert_work_card(self, card, f.carry_wt)
         lag = (f.state / "lag.txt").read_text().strip()
         self.assertIn("behind the newest nightly `v0.1.0-nightly.2`", lag)
         self.assertIn(lag, text)
@@ -534,7 +560,7 @@ class CarryAutoTest(unittest.TestCase):
         text = card.read_text()
         self.assertIn("# t3code carry onto v0.1.0-nightly.2: the automatic build failed", text)
         self.assertIn("boom-build", text)
-        assert_work_card(self, card)
+        assert_work_card(self, card, f.carry_wt)
 
     def test_open_card_takes_a_newer_nightly_once(self):
         f = AutoFixture(self.tmp.name, conflict=True)

@@ -59,13 +59,28 @@ TITLE = "t3code carry onto"
 
 
 def open_card(queue):
-    """The carry card still open (not done) in QUEUE, as (path, text), else (None, "")."""
-    heading = re.compile(rf"^# {re.escape(TITLE)} ", re.M)
+    """The carry card still open (not done) in QUEUE, as (path, text), else (None, "").
+    Only a card's frontmatter `status:` and first `# ` heading count, not its body."""
     for p in sorted(queue.glob("*.md")):
         text = p.read_text(encoding="utf-8", errors="replace")
-        if heading.search(text) and not re.search(r"^status: done\s*$", text, re.M):
+        m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+        front, body = (m[1], text[m.end():]) if m else ("", text)
+        title = re.search(r"^# (.*)", body, re.M)
+        if title and title[1].startswith(f"{TITLE} ") and \
+                not re.search(r"^status:\s*done\s*$", front, re.M):
             return p, text
     return None, ""
+
+
+def carry_checkout(repo):
+    """The worktree of REPO that has `carry` checked out (the timers' one), else REPO."""
+    path = repo
+    for line in git(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.removeprefix("worktree "))
+        elif line == "branch refs/heads/carry":
+            return path
+    return repo
 
 
 def target(tag):
@@ -182,10 +197,11 @@ def lag_line(repo, carry, base, tag, warning):
 WORK = """\
 ## What to do
 
-Hand this card to the `assistant:t3code-carry` agent, on this machine, with the clone
-`{repo}`, for `docs/fork/CARRY.md` steps 1 to 3 on `carry` only: rebase `carry` onto the
-target nightly (the newest one when it runs; a newer target may be noted under Progress),
-resolve every conflict, and run the checks. Have it stop there, with no build and no swap
+Hand this card to the `assistant:t3code-carry` agent, on this machine,
+in the checkout `{checkout}`, which has `carry` checked out,
+for `docs/fork/CARRY.md` steps 1 to 3 on `carry` only: rebase `carry` onto the target nightly
+(the newest one when it runs; a newer target may be noted under Progress), resolve every
+conflict, and run the checks. Have it stop there, with no build and no swap
 time: once `carry` holds the nightly, the next `carry_auto.sh` run (06:30) builds it, and
 `carry_swap.sh` installs it in a quiet night hour and pushes `carry` to the fork.
 
@@ -197,14 +213,14 @@ Never push to `upstream`, and never push to the fork from this card's run.
 """
 
 
-def card(tag, base, carry, conflicts, failures, range_diff, logs, repo, lag, warning=""):
+def card(tag, base, carry, conflicts, failures, range_diff, logs, checkout, lag, warning=""):
     """A queued work card that carries `carry` onto TAG, starting from the trial's result."""
     head = (f"{target(tag)}\n\n{lag}\n\nThe carry check rebased a detached copy of `carry` "
             f"({carry[:10]}, on `{base}`) onto `{tag}` in a throwaway worktree; `carry` itself "
             f"did not move. Logs: {logs}")
     if warning:
         head += f"\n\n{warning}"
-    work = WORK.format(repo=repo)
+    work = WORK.format(checkout=checkout)
     if conflicts:
         files = "\n".join(f"- `{f}`" for f in conflicts)
         return (f"{TITLE} {tag}: resolve the rebase conflicts\n{head}\n\n"
@@ -248,12 +264,13 @@ def file_card(tb, queue, body):
     print(f"filed {path} (queued)")
 
 
-def queue_carry(tb, repo, tag, lag, what, details):
-    """carry_auto.sh's failure: note TAG on the open carry card, or file a queued one."""
+def queue_carry(tb, checkout, tag, lag, what, details):
+    """carry_auto.sh's failure: note TAG on the open carry card, or file a queued one that
+    sends the agent to CHECKOUT, the worktree with `carry` checked out."""
     queue = default_queue(tb)
     if not note_open(tb, queue, tag, lag):
         file_card(tb, queue, f"{TITLE} {tag}: {what}\n{target(tag)}\n\n{lag}\n\n{details}"
-                             f"\n\n{WORK.format(repo=repo)}")
+                             f"\n\n{WORK.format(checkout=checkout)}")
 
 
 def main(argv=None):
@@ -348,7 +365,8 @@ def locked_check(a):
         git(a.repo, "worktree", "remove", "--force", str(wt), check=False)
         git(a.repo, "worktree", "prune")
 
-    body = card(tag, base, carry, conflicts, failures, range_diff, logs, a.repo, lag, warning)
+    body = card(tag, base, carry, conflicts, failures, range_diff, logs,
+                carry_checkout(a.repo), lag, warning)
     (logs / "card.md").write_text(body + "\n")
     file_card(a.taskboard, a.queue, body)
     return 0
