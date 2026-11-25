@@ -38,16 +38,8 @@ if args[1] == "add":
     print(f"queued: {card}")
     sys.exit()
 card = Path(args[2])
-text = card.read_text()
-if args[1] == "status":
-    assert args[3:] == ["started"] and "status: queued" in text, args
-    card.write_text(text.replace("status: queued", "status: started"))
-else:
-    assert args[1:] == ["ask", str(card), "--stdin"] and "status: started" in text, args
-    [q] = json.loads(sys.stdin.read())["questions"]
-    assert len(q["options"]) >= 2, q
-    card.write_text(text.replace("status: started", "status: needs-input")
-                    + f"\\n## Needs from you\\n### ? {q['id']} - {q['text']}\\n")
+assert args[1:] == ["note", str(card), "--stdin"], args
+card.write_text(card.read_text() + f"\\n## Progress\\n- {sys.stdin.read()}\\n")
 """
 
 GH_STUB = """\
@@ -78,6 +70,19 @@ def init(path):
     git(path, "config", "user.email", "you@example.com")
     git(path, "config", "user.name", "you")
     return path
+
+
+def assert_work_card(test, card, tag="v0.1.0-nightly.2"):
+    """Queued with no question, so the watcher works it. The body hands the rebase to the
+    agent and leaves the build, the swap and the push to the fork to the timers."""
+    text = card.read_text()
+    test.assertIn("status: queued", text)
+    test.assertNotIn("## Needs from you", text)
+    test.assertNotIn("Close it", text)
+    test.assertIn(f"Target: `{tag}`", text)
+    test.assertIn("`assistant:t3code-carry`", text)
+    test.assertIn("`carry_auto.sh`", text)
+    test.assertIn("Never push to `upstream`", text)
 
 
 class Fixture:
@@ -143,6 +148,13 @@ class Fixture:
     def body(self):
         return (self.root / "state" / "v0.1.0-nightly.2" / "card.md").read_text()
 
+    def nightly(self, tag):
+        """Upstream publishes another nightly TAG on top of the newest one."""
+        work = self.root / "upstream-work"
+        commit(work, "later.txt", tag + "\n", f"upstream {tag}")
+        git(work, "tag", tag)
+        git(work, "push", "-q", str(self.upstream), "HEAD:refs/heads/main", tag)
+
     def cards(self):
         return sorted(self.queue.glob("*.md")) + sorted((self.queue / "Archive").glob("*.md"))
 
@@ -161,33 +173,81 @@ class CarryCheckTest(unittest.TestCase):
         self.assertEqual(git(f.repo, "worktree", "list", "--porcelain").count("worktree "), 1)
         self.assertEqual(git(f.repo, "branch", "--format=%(refname:short)"), "carry")
 
-    def assert_report(self, f, card):
-        """Filed so no watcher dispatches it, and the body reports without instructing."""
-        text = card.read_text()
-        self.assertIn("status: needs-input", text)
-        self.assertIn("## Needs from you", text)
-        self.assertNotRegex(f.body(), r"(?i)ready for|resolve|by hand|steps? [2456]|build|swap"
-                                      r"|push")
+    def assert_work_card(self, f, card, tag="v0.1.0-nightly.2"):
+        assert_work_card(self, card, tag)
 
-    def test_passing_rebase_files_one_card_and_never_refiles(self):
+    def test_clean_rebase_queues_one_card_that_applies_it(self):
         f = Fixture(self.tmp.name)
         carry, upstream = git(f.repo, "rev-parse", "carry"), refs(f.upstream)
         code, _ = f.run()
         self.assertEqual(code, 0)
         [card] = f.cards()
         text = card.read_text()
-        self.assertIn("# t3code nightly v0.1.0-nightly.2 rebases and passes with the carry commits", text)
+        self.assertIn("# t3code carry onto v0.1.0-nightly.2: apply the clean rebase\n", text)
         self.assertIn("range-diff", text)
         self.assertTrue((f.root / "state" / "v0.1.0-nightly.2" / "range-diff.txt").read_text())
-        self.assert_report(f, card)
+        self.assert_work_card(f, card)
         self.assert_untouched(f, carry, upstream)
 
-        f.run()
-        self.assertEqual(len(f.cards()), 1)
-        card.rename(f.queue / "Archive" / card.name)
         code, out = f.run()
-        self.assertEqual((code, len(f.cards())), (0, 1))
-        self.assertIn("already filed", out)
+        self.assertEqual((code, f.cards()), (0, [card]))
+        self.assertIn("already targets v0.1.0-nightly.2", out)
+        self.assertNotIn("## Progress", card.read_text())
+
+    def test_done_card_does_not_hold_the_next_one(self):
+        f = Fixture(self.tmp.name)
+        f.run()
+        [card] = f.cards()
+        card.write_text(card.read_text().replace("status: queued", "status: done"))
+        f.run()
+        self.assertEqual(len(f.cards()), 2)
+
+    def test_open_card_takes_a_newer_nightly_as_its_target(self):
+        f = Fixture(self.tmp.name, conflict=True)
+        carry = git(f.repo, "rev-parse", "carry")
+        f.run()
+        [card] = f.cards()
+        card.write_text(card.read_text().replace("status: queued", "status: needs-input"))
+        f.nightly("v0.1.0-nightly.3")
+        upstream = refs(f.upstream)
+        code, out = f.run()
+        self.assertEqual((code, f.cards()), (0, [card]))
+        self.assertIn("v0.1.0-nightly.3 noted on the open carry card", out)
+        text = card.read_text()
+        self.assertIn("Target: `v0.1.0-nightly.3`, a newer nightly", text)
+        self.assertIn("behind the newest nightly `v0.1.0-nightly.3`", text)
+        self.assertIn("status: needs-input", text)
+        f.run()
+        self.assertEqual(card.read_text(), text)
+        self.assertFalse((f.root / "state" / "v0.1.0-nightly.3").exists())
+        self.assert_untouched(f, carry, upstream)
+
+    def test_lag_line_names_tag_commits_days_and_the_fork(self):
+        f = Fixture(self.tmp.name)
+        _, out = f.run()
+        line = ("lag: `carry` ({}) is on `v0.1.0-nightly.1`, 2 upstream commits behind the "
+                "newest nightly `v0.1.0-nightly.2`. The fork's `carry` matches the local one.")
+        line = line.format(git(f.repo, "rev-parse", "carry")[:10])
+        self.assertIn(line, out)
+        self.assertEqual((f.root / "state" / "lag.txt").read_text(), line + "\n")
+        self.assertIn(line, f.cards()[0].read_text())
+
+        git(f.repo, "tag", "v0.1.0-nightly.20261101.1", "v0.1.0-nightly.1")
+        git(f.repo, "tag", "v0.1.0-nightly.20261123.2", "v0.1.0-nightly.2")
+        carry = git(f.repo, "rev-parse", "carry")
+        self.assertIn("is on `v0.1.0-nightly.20261101.1`, 22 days and 2 upstream commits behind",
+                      carry_check.lag_line(f.repo, carry, "v0.1.0-nightly.20261101.1",
+                                           "v0.1.0-nightly.20261123.2", ""))
+        moved = carry_check.lag_line(f.repo, carry, "v0.1.0-nightly.1", "v0.1.0-nightly.2",
+                                     "warning: `origin/carry` (abc) is not `carry` (def) in x.")
+        self.assertTrue(moved.endswith(" `origin/carry` (abc) is not `carry` (def) in x."), moved)
+
+    def test_lag_line_when_carry_is_current(self):
+        f = Fixture(self.tmp.name)
+        git(f.repo, "rebase", "-q", "v0.1.0-nightly.2")
+        _, out = f.run()
+        self.assertIn("is on the newest nightly `v0.1.0-nightly.2`", out)
+        self.assertIn("newest nightly", (f.root / "state" / "lag.txt").read_text())
 
     def test_conflict_lists_files_and_leaves_carry(self):
         f = Fixture(self.tmp.name, conflict=True)
@@ -195,9 +255,10 @@ class CarryCheckTest(unittest.TestCase):
         f.run(step3=("false",))
         [card] = f.cards()
         text = card.read_text()
-        self.assertIn("# t3code nightly v0.1.0-nightly.2: carry rebase conflicts", text)
+        self.assertIn("# t3code carry onto v0.1.0-nightly.2: resolve the rebase conflicts\n",
+                      text)
         self.assertIn("app.txt", text)
-        self.assert_report(f, card)
+        self.assert_work_card(f, card)
         self.assert_untouched(f, carry, upstream)
 
     def test_conflict_on_a_path_with_no_file_lists_it(self):
@@ -207,7 +268,7 @@ class CarryCheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         [card] = f.cards()
         text = card.read_text()
-        self.assertIn("carry rebase conflicts", text)
+        self.assertIn("resolve the rebase conflicts", text)
         self.assertIn("`app.txt`", text)
         self.assert_untouched(f, carry, upstream)
 
@@ -226,7 +287,7 @@ class CarryCheckTest(unittest.TestCase):
         carry, upstream = git(f.repo, "rev-parse", "carry"), refs(f.upstream)
         f.run()
         [card] = f.cards()
-        self.assertIn("rebases and passes with the carry commits", card.read_text())
+        self.assertIn("apply the clean rebase", card.read_text())
         self.assert_untouched(f, carry, upstream)
 
     def test_failing_checks_name_the_failing_command(self):
@@ -235,10 +296,11 @@ class CarryCheckTest(unittest.TestCase):
         f.run(step3=("true", "echo boom-output; false"))
         [card] = f.cards()
         text = card.read_text()
-        self.assertIn("# t3code nightly v0.1.0-nightly.2: carry checks fail", text)
+        self.assertIn("# t3code carry onto v0.1.0-nightly.2: rebase it; the trial checks "
+                      "failed", text)
         self.assertIn("echo boom-output; false", text)
         self.assertIn("boom-output", text)
-        self.assert_report(f, card)
+        self.assert_work_card(f, card)
         self.assert_untouched(f, carry, upstream)
 
     def test_checks_run_under_nice_15(self):
@@ -352,7 +414,7 @@ class CarryCheckTest(unittest.TestCase):
         warning = f"`origin/carry` ({old[:10]}) is not `carry`"
         self.assertIn(warning, out)
         self.assertIn(warning, card.read_text())
-        self.assert_report(f, card)
+        self.assert_work_card(f, card)
 
     def test_origin_carry_moved_on_the_fork_warns(self):
         f = Fixture(self.tmp.name)
@@ -381,6 +443,116 @@ class CarryCheckTest(unittest.TestCase):
         self.assertNotIn("origin/carry", f.cards()[0].read_text())
 
 
+ZPLUG_STUB = """\
+#!/bin/sh
+shift
+[ "$1" = zconfig.py ] && { printf '{"vaultRoot": "%s", "tasksSubdir": "queue"}' "$FIXTURE_ROOT"; exit; }
+exec python3 "$FIXTURE_ROOT/taskboard_stub.py" "$@"
+"""
+
+BUILD_STUB = """\
+#!/bin/sh
+[ -e "$HOME/build-fails" ] && { echo boom-build; exit 1; }
+echo "built $*"
+"""
+
+
+class AutoFixture(Fixture):
+    """Fixture laid out as carry_auto.sh expects under a throwaway HOME: the clone, a copy of
+    this directory as the timers' checkout with carry_build.sh stubbed, the fork's `main`
+    holding the nightlies, and `zplug` pointing taskboard at the fixture's queue."""
+
+    def __init__(self, root, conflict=False):
+        super().__init__(root, conflict)
+        git(self.root / "upstream-work", "push", "-q", str(self.fork), "HEAD:refs/heads/main")
+        self.home = self.root / "home"
+        personal = self.home / "repos/personal"
+        personal.mkdir(parents=True)
+        (personal / "t3code").symlink_to(self.repo)
+        scripts = self.root / "carry-wt/docs/fork/bin"
+        scripts.mkdir(parents=True)
+        for src in Path(__file__).resolve().parent.glob("*.[ps][yh]"):
+            (scripts / src.name).write_text(src.read_text())
+            (scripts / src.name).chmod(0o755)
+        (scripts / "carry_build.sh").write_text(BUILD_STUB)
+        (personal / "t3code-carry").symlink_to(self.root / "carry-wt")
+        self.script = scripts / "carry_auto.sh"
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/zplug").write_text(ZPLUG_STUB)
+        (self.home / ".local/bin/zplug").chmod(0o755)
+        self.state = self.home / ".local/state/t3code-fork"
+
+    def nightly(self, tag):
+        super().nightly(tag)
+        git(self.root / "upstream-work", "push", "-q", str(self.fork), "HEAD:refs/heads/main")
+
+    def run(self):
+        r = subprocess.run([str(self.script)], capture_output=True, text=True,
+                           env={**os.environ, "HOME": str(self.home),
+                                "FIXTURE_ROOT": str(self.root)})
+        return r.returncode, r.stdout + r.stderr
+
+
+class CarryAutoTest(unittest.TestCase):
+    """carry_auto.sh, which the daily timer runs: a failure queues the carry for the agent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_clean_rebase_builds_and_files_nothing(self):
+        f = AutoFixture(self.tmp.name)
+        code, out = f.run()
+        self.assertEqual((code, f.cards()), (0, []), out)
+        self.assertIn("TAG=v0.1.0-nightly.2", (f.state / "pending").read_text())
+        self.assertIn("behind the newest nightly `v0.1.0-nightly.2`",
+                      (f.state / "lag.txt").read_text())
+
+    def test_conflict_queues_a_work_card_and_leaves_carry(self):
+        f = AutoFixture(self.tmp.name, conflict=True)
+        carry, upstream = git(f.repo, "rev-parse", "carry"), refs(f.upstream)
+        code, out = f.run()
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        text = card.read_text()
+        self.assertIn("# t3code carry onto v0.1.0-nightly.2: resolve the rebase conflicts", text)
+        self.assertIn("app.txt", text)
+        assert_work_card(self, card)
+        lag = (f.state / "lag.txt").read_text().strip()
+        self.assertIn("behind the newest nightly `v0.1.0-nightly.2`", lag)
+        self.assertIn(lag, text)
+        self.assertEqual(git(f.repo, "rev-parse", "carry"), carry)
+        self.assertEqual(refs(f.upstream), upstream)
+        self.assertFalse((f.state / "pending").exists())
+
+    def test_failing_build_queues_a_work_card(self):
+        f = AutoFixture(self.tmp.name)
+        (f.home / "build-fails").touch()
+        code, out = f.run()
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        text = card.read_text()
+        self.assertIn("# t3code carry onto v0.1.0-nightly.2: the automatic build failed", text)
+        self.assertIn("boom-build", text)
+        assert_work_card(self, card)
+
+    def test_open_card_takes_a_newer_nightly_once(self):
+        f = AutoFixture(self.tmp.name, conflict=True)
+        f.run()
+        [card] = f.cards()
+        card.write_text(card.read_text().replace("status: queued", "status: needs-input"))
+        f.nightly("v0.1.0-nightly.3")
+        code, out = f.run()
+        self.assertEqual((code, f.cards()), (1, [card]), out)
+        text = card.read_text()
+        self.assertIn("Target: `v0.1.0-nightly.3`, a newer nightly", text)
+        self.assertIn("status: needs-input", text)
+        code, out = f.run()
+        self.assertEqual((code, card.read_text()), (0, text), out)
+        self.assertIn("behind the newest nightly `v0.1.0-nightly.3`",
+                      (f.state / "lag.txt").read_text())
+
+
 class UnitFileTest(unittest.TestCase):
     UNITS = Path(__file__).resolve().parent.parent / "systemd"
     CHECKOUT = "%h/repos/personal/t3code-carry/"
@@ -401,6 +573,14 @@ class UnitFileTest(unittest.TestCase):
         text = (self.UNITS / "t3code-carry-check.service").read_text()
         hours = int(re.search(r"(?m)^TimeoutStartSec=(\d+)h$", text)[1])
         self.assertGreater(hours * 3600, len(carry_check.STEP3) * carry_check.STEP_TIMEOUT)
+
+    def test_bytecode_stays_out_of_the_timers_checkout(self):
+        # carry_auto.sh imports carry_check there, and carry_swap.sh refuses a dirty checkout
+        tree = Path(__file__).resolve().parents[3]
+        self.assertEqual(git(tree, "ls-files", "docs/fork/bin/__pycache__"), "")
+        ignored = subprocess.run(["git", "-C", str(tree), "check-ignore", "-q",
+                                  "docs/fork/bin/__pycache__/carry_check.cpython-313.pyc"])
+        self.assertEqual(ignored.returncode, 0)
 
 
 class ForkSyncTest(unittest.TestCase):
