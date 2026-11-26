@@ -37,6 +37,8 @@ if [ ! -x "$NODE_DIR/bin/node" ]; then
 fi
 # env.sh puts another checkout's node_modules/.bin on PATH; this worktree's own must win
 export PATH="$NODE_DIR/bin:$B/node_modules/.bin:$PATH"
+# vite-plus 1.8's `vp install` (build-cli-archive.ts) needs a bare pnpm on PATH; env.sh puts this dir on it
+corepack enable --install-directory "$HOME/scratch/tools/bin" pnpm
 
 step "install"
 $N corepack pnpm@12.14.0 install --frozen-lockfile

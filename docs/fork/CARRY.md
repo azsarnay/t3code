@@ -63,6 +63,7 @@ Not automated: the desktop and phone apps. They stay on upstream's own nightly c
 4. Build. `.env` is a copy of `.env.example`, which carries the same public relay and Clerk config as the stock binary. Use `V=<tag without the v>.scheduler.<n>`, counting up from the last build:
 
    ```
+   corepack enable --install-directory ~/scratch/tools/bin pnpm   # the archive step's `vp install` needs a bare pnpm
    node scripts/update-release-package-versions.ts "$V"
    vp run --filter t3 build
    node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
