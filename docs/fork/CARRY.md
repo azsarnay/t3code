@@ -8,7 +8,7 @@ This fork, `azsarnay/t3code`, keeps its own changes on one branch, `carry`, on t
 
 Today `carry` holds two changes: the scheduled-run-outcomes fix, and account names for hub usage sources (`accountNames` on a usage limit source in settings). Upstream `main` had neither on 2026-11-24: it still marks a scheduled run `succeeded` when the message is dispatched. The scheduler fix adds no numbered migration: `apps/server/src/scheduledTasks/scheduledTaskOutcomeSchema.ts` adds its columns at service start, so the database's migration history stays the same as stock.
 
-The build tools live outside the repo. Load them first with `. ~/scratch/tools/env.sh` (Node 26.12.1, pnpm through corepack, patchelf, and the `vp` in `~/scratch/t3code-sro`). The build itself needs the Node that `package.json` pins under `engines.node`; `carry_build.sh` downloads that one into `~/scratch/tools` when it is missing and puts it first on `PATH`. Run heavy steps under `nice -n 15`, since agents share the VM. `git config rerere.enabled true` is set in `~/repos/personal/t3code`, so a conflict resolved once is reapplied on later rebases.
+The build tools live outside the repo. Load them first with `. ~/scratch/tools/env.sh` (Node 26.12.1, pnpm through corepack, patchelf, and `vp`: the sourcing checkout's own `node_modules/.bin/vp` when it has one, else the one in `~/scratch/t3code-sro`). The build itself needs the Node that `package.json` pins under `engines.node`; `carry_build.sh` downloads that one into `~/scratch/tools` when it is missing and puts it first on `PATH`. Run heavy steps under `nice -n 15`, since agents share the VM. `git config rerere.enabled true` is set in `~/repos/personal/t3code`, so a conflict resolved once is reapplied on later rebases.
 
 ## Automatic updates
 
