@@ -89,12 +89,13 @@ const seedProjection = Effect.fn("test.seedProjection")(function* (
     readonly status: string;
     readonly ordinal: number;
     readonly messageRunId?: string | null;
+    readonly threadId?: string;
   },
 ) {
   if (input.messageRunId !== null)
     yield* sql`INSERT INTO orchestration_v2_projection_messages ${sql.insert({
       message_id: input.messageId,
-      thread_id: "outcome-thread",
+      thread_id: input.threadId ?? "outcome-thread",
       run_id: input.messageRunId ?? input.runId,
       node_id: null,
       role: "user",
@@ -105,7 +106,7 @@ const seedProjection = Effect.fn("test.seedProjection")(function* (
     })}`;
   yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
     run_id: input.runId,
-    thread_id: "outcome-thread",
+    thread_id: input.threadId ?? "outcome-thread",
     ordinal: input.ordinal,
     provider: "codex",
     status: input.status,
@@ -824,8 +825,18 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
 it.effect.each([
   { status: "failed", recorded: "failed", error: "Weekly usage limit reached", heldWarning: false },
   { status: "failed", recorded: "failed", error: "Weekly usage limit reached", heldWarning: true },
-  { status: "interrupted", recorded: "cancelled", error: "The run was stopped.", heldWarning: false },
-  { status: "cancelled", recorded: "cancelled", error: "The run was cancelled.", heldWarning: false },
+  {
+    status: "interrupted",
+    recorded: "cancelled",
+    error: "The run was stopped.",
+    heldWarning: false,
+  },
+  {
+    status: "cancelled",
+    recorded: "cancelled",
+    error: "The run was cancelled.",
+    heldWarning: false,
+  },
   { status: "completed", recorded: "succeeded", error: null, heldWarning: true },
   // Promoted to steer the active run: its own run is cancelled, its message joins run:1.
   {
