@@ -199,21 +199,25 @@ WORK = """\
 ## What to do
 
 Hand this card to the `assistant:t3code-carry` agent, for `docs/fork/CARRY.md` steps 1 to 3
-on `carry` only, in the checkout `{checkout}` on `{host}`, which has `carry` checked out. From
-any other machine the agent works there over `ssh {host}`; a machine without the agent follows
-its steps by hand the same way. Steps 1 to 3: rebase `carry` onto the target nightly (the
-newest one when it runs; a newer target may be noted under Progress), resolve every conflict,
-and run the checks. Have it stop there, with no swap.
+on `carry` only, in the checkout `{checkout}` on `{host}`, which has `carry` checked out.
+That checkout on `{host}` is the only one to change. Another machine may have a clone at the
+same path, with its own older `carry` and its own T3: that one is not this, so tell the agent
+plainly that every git, test and build command runs on `{host}` as `ssh {host} '...'`, unless
+the run is on `{host}` itself. A machine without the agent follows its steps by hand the same
+way. Steps 1 to 3: rebase `carry` onto the target nightly (the newest one when it runs; a
+newer target may be noted under Progress), resolve every conflict, and run the checks. Have it
+stop there, with no swap.
 
-Once `carry` holds the target and the checks pass, start the build the same day:
-`ssh {host} systemctl --user start --no-block t3code-carry-check.service` (drop the `ssh {host}`
-on `{host}` itself). That runs `carry_auto.sh`, which builds the new `carry`, and
-`carry_swap.sh` installs it in that night's quiet hours and pushes `carry` to the fork. If
-the run cannot start it, the hourly `carry_auto.sh` runs (06:30 to 23:30) build it within the hour.
+Close the card with the agent's report when `carry` on `{host}` holds the target and the
+checks pass. Then start the build the same day:
+`ssh {host} systemctl --user start --no-block t3code-carry-check.service` (drop the
+`ssh {host}` on `{host}` itself). That runs `carry_auto.sh`, which builds the new `carry` once
+this card is closed, and `carry_swap.sh` installs it in that night's quiet hours and pushes
+`carry` to the fork. If the run cannot start it, the hourly `carry_auto.sh` runs (06:30 to
+23:30) build it within the hour.
 
-Close the card with the agent's report when `carry` holds the target. When the agent stops
-instead (a conflict it cannot resolve with the fix kept, a failing check), park the card for
-the owner with that report; nothing else here needs them.
+When the agent stops instead (a conflict it cannot resolve with the fix kept, a failing
+check), park the card for the owner with that report; nothing else here needs them.
 
 Never push to `upstream`, and never push to the fork from this card's run.
 """
