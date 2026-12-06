@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Daily: put `carry` on the newest upstream nightly the fork has, test it, build it, and queue the
 # build for the night swap (carry_swap.sh). Does nothing when that build already exists or runs.
-# A rebase conflict or a failing check queues `carry` for the assistant:t3code-carry agent (one
-# card at a time; a newer nightly is noted on it) and stops; `carry` and T3 are not touched.
+# A rebase conflict or a failing check queues `carry` for the assistant:t3code-carry agent on
+# $CARD_MACHINE (one card at a time; a newer nightly is noted on it) and stops; `carry` and T3
+# are not touched. The timer runs it hourly, so a card that moves `carry` is built that day:
+# a run whose key (nightly and `carry` commit) was already tried does nothing.
 # Every run prints how far `carry` is behind, and writes it to $STATE/lag.txt.
 # Never swaps T3, moves `carry` or pushes. Usage: carry_auto.sh [--dry-run]
 set -euo pipefail
@@ -48,7 +50,7 @@ fail() {   # fail "<card title after the tag>" "<what went wrong>"
 
 \`\`\`
 $(tail -n 40 "$LOG" | sed 's/\x1b\[[0-9;]*m//g')
-\`\`\`" <<'PY' || true
+\`\`\`" "$CARD_MACHINE" <<'PY' || true
 import sys
 sys.path.insert(0, sys.argv[1])
 import carry_check

@@ -1,6 +1,11 @@
 [Unit]
 Description=t3code carry build (put carry on the newest nightly, test, build, queue the night swap)
 
+# Skip (not fail) while a card's agent rebases `carry` in the timers' checkout: its scripts
+# there are half-rebased until the rebase ends.
+ConditionPathExists=!%h/repos/personal/t3code/.git/worktrees/t3code-carry/rebase-merge
+ConditionPathExists=!%h/repos/personal/t3code/.git/worktrees/t3code-carry/rebase-apply
+
 [Service]
 Type=oneshot
 # a build takes about ten minutes; this bounds a hung one

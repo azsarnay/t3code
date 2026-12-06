@@ -7,6 +7,8 @@ CARRY_WT=$HOME/repos/personal/t3code-carry
 SERVE=$HOME/scratch/release-serve
 PENDING=$STATE/pending            # the build waiting for a quiet night hour: V=, SHA=, TAG=, SRC= lines
 SERVICE_STATE=$HOME/.t3/runtime/service-state.json
+# whose watcher works a carry card (it has the assistant:t3code-carry agent); empty: any machine
+CARD_MACHINE=${CARRY_CARD_MACHINE-ubuntu-hub}
 mkdir -p "$STATE"
 
 running() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["activeVersion"])' "$SERVICE_STATE"; }

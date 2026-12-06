@@ -10,6 +10,7 @@ import json
 import os
 import re
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,10 +32,18 @@ args = sys.argv[1:]
 assert args[0] == "taskboard.py", args
 if args[1] == "add":
     queue = Path(args[args.index("--dir") + 1])
+    front = "status: queued\\n"
+    if "--machine" in args:   # like taskboard: the machine must report in the queue's _fleet
+        machine = args[args.index("--machine") + 1]
+        if not (queue / "_fleet" / f"{machine}.json").is_file():
+            sys.exit(f"no machine {machine!r} reports in {queue / '_fleet'}")
+        front += f"machine: {machine}\\n"
+    if "--offload" in args:
+        front += f"offload: {args[args.index('--offload') + 1]}\\n"
     title, _, body = sys.stdin.read().partition("\\n")
     n = len(list(queue.glob("*.md"))) + len(list((queue / "Archive").glob("*.md"))) + 1
     card = queue / f"card-{n}.md"
-    card.write_text(f"---\\nstatus: queued\\n---\\n\\n# {title}\\n\\n## Task\\n{body}\\n")
+    card.write_text(f"---\\n{front}---\\n\\n# {title}\\n\\n## Task\\n{body}\\n")
     print(f"queued: {card}")
     sys.exit()
 card = Path(args[2])
@@ -77,7 +86,10 @@ def assert_work_card(test, card, checkout, tag="v0.1.0-nightly.2"):
     agent, in CHECKOUT (where `carry` is checked out), and leaves the build, the swap and the
     push to the fork to the timers."""
     text = card.read_text()
-    test.assertIn(f"in the checkout `{checkout}`, which has `carry` checked out", text)
+    host = socket.gethostname()
+    test.assertIn(f"in the checkout `{checkout}` on `{host}`, which has `carry` checked out", text)
+    test.assertIn(f"`ssh {host} systemctl --user start --no-block t3code-carry-check.service`",
+                  text)
     test.assertIn("status: queued", text)
     test.assertNotIn("## Needs from you", text)
     test.assertNotIn("Close it", text)
@@ -512,10 +524,10 @@ class AutoFixture(Fixture):
         super().nightly(tag)
         git(self.root / "upstream-work", "push", "-q", str(self.fork), "HEAD:refs/heads/main")
 
-    def run(self):
+    def run(self, **env):
         r = subprocess.run([str(self.script)], capture_output=True, text=True,
                            env={**os.environ, "HOME": str(self.home),
-                                "FIXTURE_ROOT": str(self.root)})
+                                "FIXTURE_ROOT": str(self.root), **env})
         return r.returncode, r.stdout + r.stderr
 
 
@@ -579,6 +591,63 @@ class CarryAutoTest(unittest.TestCase):
                       (f.state / "lag.txt").read_text())
 
 
+    def test_conflict_card_goes_to_the_card_machine_and_stays_there(self):
+        f = AutoFixture(self.tmp.name, conflict=True)
+        (f.queue / "_fleet").mkdir()
+        (f.queue / "_fleet" / "ubuntu-hub.json").write_text('{"machine": "ubuntu-hub"}')
+        code, out = f.run()
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        text = card.read_text()
+        self.assertIn("machine: ubuntu-hub\n", text)
+        self.assertIn("offload: never\n", text)
+        self.assertNotIn("Not sent to", text)
+        assert_work_card(self, card, f.carry_wt)
+
+    def test_card_says_why_when_the_card_machine_is_refused(self):
+        f = AutoFixture(self.tmp.name, conflict=True)   # no _fleet: taskboard refuses the machine
+        code, out = f.run()
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        text = card.read_text()
+        self.assertNotIn("machine:", text)
+        self.assertIn("Not sent to `ubuntu-hub`, the machine with the agent", text)
+        self.assertIn("no machine 'ubuntu-hub' reports", text)
+        assert_work_card(self, card, f.carry_wt)
+
+    def test_card_says_why_when_no_card_machine_is_set(self):
+        f = AutoFixture(self.tmp.name, conflict=True)
+        code, out = f.run(CARRY_CARD_MACHINE="")
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        self.assertIn("`CARRY_CARD_MACHINE` is empty", card.read_text())
+
+    def test_closed_conflict_card_is_built_by_the_next_run_that_day(self):
+        # 12-06: the card moved `carry` onto the nightly at 06:41; with one run a day the build
+        # waited for 06:30 the next day, and the swap one more night
+        f = AutoFixture(self.tmp.name, conflict=True)
+        code, out = f.run()
+        self.assertEqual(code, 1, out)
+        [card] = f.cards()
+        code, out = f.run()     # an hourly run before the card closes: nothing new, no card
+        self.assertEqual((code, f.cards()), (0, [card]), out)
+        self.assertIn("already failed", out)
+        self.assertFalse((f.state / "pending").exists())
+        # the card's run: `carry` rebased onto the nightly, conflict resolved
+        git(f.repo, "reset", "-q", "--hard", "v0.1.0-nightly.2")
+        commit(f.repo, "app.txt", "two\nours\n", "fix")
+        head = commit(f.repo, "carry.md", "notes\n", "notes")
+        code, out = f.run()
+        self.assertEqual((code, f.cards()), (0, [card]), out)
+        pending = (f.state / "pending").read_text()
+        self.assertIn("TAG=v0.1.0-nightly.2", pending)
+        self.assertIn(f"SRC={head}", pending)
+        self.assertIn(f"v0.1.0-nightly.2 {head} built", (f.state / "last").read_text())
+        code, out = f.run()     # later hourly runs leave the build alone
+        self.assertEqual(code, 0, out)
+        self.assertIn("already built", out)
+        self.assertEqual((f.state / "pending").read_text(), pending)
+
 class UnitFileTest(unittest.TestCase):
     UNITS = Path(__file__).resolve().parent.parent / "systemd"
     CHECKOUT = "%h/repos/personal/t3code-carry/"
@@ -594,6 +663,15 @@ class UnitFileTest(unittest.TestCase):
             [script] = re.findall(r"(?m)^ExecStart=(?:\S*python3 )?(\S+)", text)
             self.assertTrue(script.startswith(self.CHECKOUT), script)
             self.assertTrue((tree / script.removeprefix(self.CHECKOUT)).is_file(), script)
+
+    def test_carry_check_runs_hourly_after_0630_and_skips_a_rebase_in_progress(self):
+        timer = (self.UNITS / "t3code-carry-check.timer").read_text()
+        self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", timer),
+                         ["*-*-* 06:30:00", "*-*-* 07..23:30:00"])
+        service = (self.UNITS / "t3code-carry-check.service").read_text()
+        gitdir = "%h/repos/personal/t3code/.git/worktrees/t3code-carry"
+        for d in ("rebase-merge", "rebase-apply"):
+            self.assertIn(f"ConditionPathExists=!{gitdir}/{d}\n", service)
 
     def test_carry_check_timeout_outlasts_its_checks(self):
         text = (self.UNITS / "t3code-carry-check.service").read_text()
