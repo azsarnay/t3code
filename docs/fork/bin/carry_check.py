@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -197,13 +198,18 @@ def lag_line(repo, carry, base, tag, warning):
 WORK = """\
 ## What to do
 
-Hand this card to the `assistant:t3code-carry` agent, on this machine,
-in the checkout `{checkout}`, which has `carry` checked out,
-for `docs/fork/CARRY.md` steps 1 to 3 on `carry` only: rebase `carry` onto the target nightly
-(the newest one when it runs; a newer target may be noted under Progress), resolve every
-conflict, and run the checks. Have it stop there, with no build and no swap
-time: once `carry` holds the nightly, the next `carry_auto.sh` run (06:30) builds it, and
-`carry_swap.sh` installs it in a quiet night hour and pushes `carry` to the fork.
+Hand this card to the `assistant:t3code-carry` agent, for `docs/fork/CARRY.md` steps 1 to 3
+on `carry` only, in the checkout `{checkout}` on `{host}`, which has `carry` checked out. From
+any other machine the agent works there over `ssh {host}`; a machine without the agent follows
+its steps by hand the same way. Steps 1 to 3: rebase `carry` onto the target nightly (the
+newest one when it runs; a newer target may be noted under Progress), resolve every conflict,
+and run the checks. Have it stop there, with no swap.
+
+Once `carry` holds the target and the checks pass, start the build the same day:
+`ssh {host} systemctl --user start --no-block t3code-carry-check.service` (drop the `ssh {host}`
+on `{host}` itself). That runs `carry_auto.sh`, which builds the new `carry`, and
+`carry_swap.sh` installs it in that night's quiet hours and pushes `carry` to the fork. If
+the run cannot start it, the hourly `carry_auto.sh` runs (06:30 to 23:30) build it within the hour.
 
 Close the card with the agent's report when `carry` holds the target. When the agent stops
 instead (a conflict it cannot resolve with the fix kept, a failing check), park the card for
@@ -211,6 +217,13 @@ the owner with that report; nothing else here needs them.
 
 Never push to `upstream`, and never push to the fork from this card's run.
 """
+
+# The machine whose watcher works a carry card: it has the agent and reaches this host over ssh.
+CARD_MACHINE = "ubuntu-hub"
+
+
+def work(checkout):
+    return WORK.format(checkout=checkout, host=socket.gethostname())
 
 
 def card(tag, base, carry, conflicts, failures, range_diff, logs, checkout, lag, warning=""):
@@ -220,19 +233,19 @@ def card(tag, base, carry, conflicts, failures, range_diff, logs, checkout, lag,
             f"did not move. Logs: {logs}")
     if warning:
         head += f"\n\n{warning}"
-    work = WORK.format(checkout=checkout)
+    work_text = work(checkout)
     if conflicts:
         files = "\n".join(f"- `{f}`" for f in conflicts)
         return (f"{TITLE} {tag}: resolve the rebase conflicts\n{head}\n\n"
                 f"The trial rebase stopped on these files (rerere had no resolution):\n"
-                f"{files}\n\n{work}")
+                f"{files}\n\n{work_text}")
     rd = f"`git range-diff {base}..carry {tag}..<rebased>`:\n{fence(range_diff)}"
     if failures:
         parts = "\n\n".join(f"`{cmd}` failed:\n{fence(tail)}" for cmd, tail in failures)
         return (f"{TITLE} {tag}: rebase it; the trial checks failed\n{head}\n\n{rd}"
-                f"\n\nCARRY.md step 3 on the trial rebase:\n\n{parts}\n\n{work}")
+                f"\n\nCARRY.md step 3 on the trial rebase:\n\n{parts}\n\n{work_text}")
     return (f"{TITLE} {tag}: apply the clean rebase\n{head}\n\n{rd}\n\n"
-            f"CARRY.md step 3 passed on the trial rebase.\n\n{work}")
+            f"CARRY.md step 3 passed on the trial rebase.\n\n{work_text}")
 
 
 def taskboard(cmd, *args, stdin):
@@ -258,19 +271,34 @@ def note_open(tb, queue, tag, lag):
     return held
 
 
-def file_card(tb, queue, body):
-    path = taskboard(tb, "add", "--dir", str(queue), "--priority", "medium",
-                     "--stdin", stdin=body).removeprefix("queued: ")
+def file_card(tb, queue, body, machine=CARD_MACHINE):
+    """File BODY as a queued card for MACHINE's watcher, never lent elsewhere. When MACHINE is
+    empty, or taskboard refuses it (it stopped reporting to the fleet), file it for any machine
+    and say why in the card."""
+    add = ["add", "--dir", str(queue), "--priority", "medium"]
+    if machine:
+        try:
+            path = taskboard(tb, *add, "--machine", machine, "--offload", "never", "--stdin",
+                             stdin=body).removeprefix("queued: ")
+            print(f"filed {path} (queued for {machine})")
+            return
+        except SystemExit as e:
+            body += (f"\n\nNot sent to `{machine}`, the machine with the agent: taskboard "
+                     f"refused it, so any machine's watcher may take this card.\n{fence(str(e))}")
+    else:
+        body += ("\n\nNot sent to a machine: `CARRY_CARD_MACHINE` is empty, so any machine's "
+                 "watcher may take this card.")
+    path = taskboard(tb, *add, "--stdin", stdin=body).removeprefix("queued: ")
     print(f"filed {path} (queued)")
 
 
-def queue_carry(tb, checkout, tag, lag, what, details):
-    """carry_auto.sh's failure: note TAG on the open carry card, or file a queued one that
-    sends the agent to CHECKOUT, the worktree with `carry` checked out."""
+def queue_carry(tb, checkout, tag, lag, what, details, machine=CARD_MACHINE):
+    """carry_auto.sh's failure: note TAG on the open carry card, or file a queued one for
+    MACHINE that sends the agent to CHECKOUT, the worktree with `carry` checked out."""
     queue = default_queue(tb)
     if not note_open(tb, queue, tag, lag):
         file_card(tb, queue, f"{TITLE} {tag}: {what}\n{target(tag)}\n\n{lag}\n\n{details}"
-                             f"\n\n{WORK.format(checkout=checkout)}")
+                             f"\n\n{work(checkout)}", machine)
 
 
 def main(argv=None):
@@ -285,6 +313,8 @@ def main(argv=None):
     ap.add_argument("--queue", type=Path, help="the taskboard queue dir (default: taskboard's)")
     ap.add_argument("--env-sh", default=str(Path.home() / "scratch/tools/env.sh"),
                     help="sourced before step 3; empty to skip")
+    ap.add_argument("--card-machine", default=os.environ.get("CARRY_CARD_MACHINE", CARD_MACHINE),
+                    help="the machine whose watcher works the card; empty for any")
     ap.add_argument("--taskboard", default="zplug taskboard",
                     help="command that runs taskboard's scripts (tests pass a stub)")
     a = ap.parse_args(argv)
@@ -368,7 +398,7 @@ def locked_check(a):
     body = card(tag, base, carry, conflicts, failures, range_diff, logs,
                 carry_checkout(a.repo), lag, warning)
     (logs / "card.md").write_text(body + "\n")
-    file_card(a.taskboard, a.queue, body)
+    file_card(a.taskboard, a.queue, body, a.card_machine)
     return 0
 
 
