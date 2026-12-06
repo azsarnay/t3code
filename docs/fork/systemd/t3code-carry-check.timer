@@ -1,8 +1,10 @@
 [Unit]
-Description=t3code carry check, daily 06:30
+Description=t3code carry check, daily 06:30, then hourly to 23:30 so a carry card's fix builds that day
 
 [Timer]
 OnCalendar=*-*-* 06:30:00
+# A run whose nightly and carry commit were already tried ends after the fetch and lag line.
+OnCalendar=*-*-* 07..23:30:00
 Persistent=true
 
 [Install]
