@@ -35,6 +35,19 @@ echo "$LAG"; [ "$DRY" = 1 ] || echo "$LAG" > "$STATE/lag.txt"
 LAST=$(cat "$STATE/last" 2>/dev/null || true)
 case "$LAST" in "$KEY "*) echo "carry ${SRC:0:10} on $TAG: already ${LAST##* }"; exit 0;; esac
 
+# `carry` moved onto the nightly while a carry card is open: its run is still checking or fixing
+# it, so build once the card is closed (its run starts this unit; the hourly run is the backstop)
+if [ "$REBASE" = 0 ]; then
+  OPEN=$(python3 - "$DIR" <<'PY' || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import carry_check
+print(carry_check.open_card(carry_check.default_queue("zplug taskboard"))[0] or "")
+PY
+  )
+  [ -z "$OPEN" ] || { echo "carry ${SRC:0:10} on $TAG: waiting for the open carry card $OPEN"; exit 0; }
+fi
+
 # `|| true`: no build of a new nightly yet makes ls fail, and pipefail would end the run here
 n=$(( $( { ls -d "$SERVE/v${TAG#v}.scheduler."* 2>/dev/null || true; } | sed 's/.*\.//' | sort -n | tail -1) + 1 ))
 V=${TAG#v}.scheduler.$n

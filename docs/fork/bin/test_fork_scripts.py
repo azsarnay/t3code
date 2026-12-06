@@ -90,6 +90,8 @@ def assert_work_card(test, card, checkout, tag="v0.1.0-nightly.2"):
     test.assertIn(f"in the checkout `{checkout}` on `{host}`, which has `carry` checked out", text)
     test.assertIn(f"`ssh {host} systemctl --user start --no-block t3code-carry-check.service`",
                   text)
+    test.assertIn(f"every git, test and build command runs on `{host}` as `ssh {host} '...'`",
+                  " ".join(text.split()))
     test.assertIn("status: queued", text)
     test.assertNotIn("## Needs from you", text)
     test.assertNotIn("Close it", text)
@@ -526,8 +528,9 @@ class AutoFixture(Fixture):
 
     def run(self, **env):
         r = subprocess.run([str(self.script)], capture_output=True, text=True,
-                           env={**os.environ, "HOME": str(self.home),
-                                "FIXTURE_ROOT": str(self.root), **env})
+                           env={**{k: v for k, v in os.environ.items()
+                                   if k != "CARRY_CARD_MACHINE"},
+                                "HOME": str(self.home), "FIXTURE_ROOT": str(self.root), **env})
         return r.returncode, r.stdout + r.stderr
 
 
@@ -637,7 +640,12 @@ class CarryAutoTest(unittest.TestCase):
         git(f.repo, "reset", "-q", "--hard", "v0.1.0-nightly.2")
         commit(f.repo, "app.txt", "two\nours\n", "fix")
         head = commit(f.repo, "carry.md", "notes\n", "notes")
-        code, out = f.run()
+        code, out = f.run()     # its checks are still running: no build yet
+        self.assertEqual(code, 0, out)
+        self.assertIn("waiting for the open carry card", out)
+        self.assertFalse((f.state / "pending").exists())
+        card.write_text(card.read_text().replace("status: queued", "status: done"))
+        code, out = f.run()     # the card closed: the run it starts (or the hourly one) builds
         self.assertEqual((code, f.cards()), (0, [card]), out)
         pending = (f.state / "pending").read_text()
         self.assertIn("TAG=v0.1.0-nightly.2", pending)
