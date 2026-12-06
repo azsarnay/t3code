@@ -718,7 +718,8 @@ it.effect(
         accepted: false,
       });
       assert.deepEqual(launches, ["Run task"]);
-      assert.equal(row?.last_run_status, "succeeded");
+      // The fork records only an outcome it saw; the mocked launch makes no run.
+      assert.equal(row?.last_run_status, "unknown");
       assert.equal(row?.next_run_at, nextSlotIso);
       assert.equal(row?.run_count, 1);
     }),
