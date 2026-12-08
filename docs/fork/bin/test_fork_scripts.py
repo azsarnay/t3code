@@ -1,9 +1,12 @@
-"""Tests for fork_sync.py and carry_check.py against throwaway git repos.
+"""Tests for fork_sync.py, carry_check.py, carry_auto.sh and the night swap's quiet checks
+(carry_swap.sh, t3_swap_guard.py) against throwaway git repos, a fake /proc and a fake
+T3 database.
 
 Run: python3 -m unittest discover -s docs/fork/bin
 """
 
 import contextlib
+import datetime
 import fcntl
 import io
 import json
@@ -11,6 +14,7 @@ import os
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import carry_check  # noqa: E402
 import fork_sync  # noqa: E402
+import t3_swap_guard  # noqa: E402
 
 TASKBOARD_STUB = """\
 import json
@@ -695,6 +700,17 @@ class UnitFileTest(unittest.TestCase):
         self.assertEqual(ignored.returncode, 0)
 
 
+    def test_swap_runs_only_when_the_guard_says_t3_is_quiet(self):
+        dropin = self.UNITS / "t3code-carry-swap.service.d/t3-quiet-guard.conf"
+        [guard] = re.findall(r"(?m)^ExecCondition=(\S+)$", dropin.read_text())
+        tree = Path(__file__).resolve().parents[3]
+        self.assertTrue(guard.startswith(self.CHECKOUT), guard)
+        self.assertTrue(os.access(tree / guard.removeprefix(self.CHECKOUT), os.X_OK), guard)
+        # the install step copies the drop-in directory too
+        self.assertIn("cp -r docs/fork/systemd/* ~/.config/systemd/user/",
+                      (tree / "docs/fork/CARRY.md").read_text())
+
+
 class ForkSyncTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -772,6 +788,279 @@ class ForkSyncTest(unittest.TestCase):
         code, _ = self.run_sync()
         self.assertNotEqual(code, 0)
         self.assertEqual(git(self.checkout, "rev-parse", "main"), self.old)
+
+
+# carry_swap.sh's stubs: every pid in the fake /proc is an agent, `ps --ppid P` prints P's
+# children file, `systemctl` reports the units listed in ~/active-units, and `sleep` (the CPU
+# sample) moves each stat.after over its stat, as if the agent used that much CPU meanwhile.
+SWAP_STUBS = {
+    "pgrep": '[ "$*" = "-x claude|codex" ] || exit 2\nls "$CARRY_SWAP_PROC"\n',
+    "ps": '[ "$1 $3" = "--ppid -o" ] || exit 2\ncat "$CARRY_SWAP_PROC/$2/children" 2>/dev/null\nexit 0\n',
+    "systemctl": 'units=$(cat "$HOME/active-units" 2>/dev/null)\n'
+                 'case "$*" in\n'
+                 '  *list-units*) for u in $units; do case $u in taskboard-execution-*)'
+                 ' echo "$u loaded active running card run";; esac; done;;\n'
+                 '  *is-active*) for u in $units; do [ "$u" = "${@: -1}" ] && exit 0; done; exit 3;;\n'
+                 'esac\n',
+    "sleep": 'for f in "$CARRY_SWAP_PROC"/*/stat.after; do [ -e "$f" ] && mv "$f" "${f%.after}"; done\n'
+             'exit 0\n',
+}
+APP = "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+T3_AGENT = APP + "app-t3code.slice/app-t3code-agents.slice/t3code-claude-6ae52c11.scope"
+CMD_RUN = APP + "cmd-93d269e9322749fb8a486c39f00fa824.scope"
+
+
+class SwapFixture:
+    """A throwaway HOME with a pending build, a running T3 build and the served archive, so
+    `carry_swap.sh --dry-run` stops right after its quiet check: exit 0 when quiet, 75 when not."""
+
+    def __init__(self, root):
+        self.home = Path(root) / "home"
+        self.proc = Path(root) / "proc"
+        self.proc.mkdir()
+        stubs = self.home / ".local/bin"
+        stubs.mkdir(parents=True)
+        for name, body in SWAP_STUBS.items():
+            (stubs / name).write_text("#!/bin/bash\n" + body)
+            (stubs / name).chmod(0o755)
+        state = self.home / ".local/state/t3code-fork"
+        state.mkdir(parents=True)
+        (state / "pending").write_text("V=0.2.0\nSHA=abc\nTAG=v0.2.0\nSRC=abc\n")
+        runtime = self.home / ".t3/runtime"
+        (runtime / "versions/0.1.0").mkdir(parents=True)
+        (runtime / "versions/0.1.0/t3").write_text("#!/bin/sh\n")
+        (runtime / "versions/0.1.0/t3").chmod(0o755)
+        (runtime / "service-state.json").write_text(json.dumps({"activeVersion": "0.1.0"}))
+        serve = self.home / "scratch/release-serve/v0.2.0"
+        serve.mkdir(parents=True)
+        (serve / "t3.tar.gz").write_text("build\n")
+        subprocess.run(["sh", "-c", "sha256sum t3.tar.gz > SHA256SUMS"], cwd=serve, check=True)
+        self.projects = self.home / ".claude/projects/-home-you"
+        self.projects.mkdir(parents=True)
+        self.hz = os.sysconf("SC_CLK_TCK")
+        self.next_pid = 100
+
+    def agent(self, cgroup, comm="claude", cpu=0, tool=False, fresh=False):
+        """An agent in CGROUP that uses CPU percent over the sample, has a tool shell running
+        when TOOL, and wrote its transcript within the last minute when FRESH (else 20 minutes
+        ago)."""
+        pid, self.next_pid = self.next_pid, self.next_pid + 1
+        d = self.proc / str(pid)
+        d.mkdir()
+
+        def stat(ticks):
+            return f"{pid} ({comm}) S " + "0 " * 10 + f"{ticks} 0 " + "0 " * 5 + "\n"
+        (d / "stat").write_text(stat(1000))
+        if cpu:
+            (d / "stat.after").write_text(stat(1000 + self.hz * 30 * cpu // 100))
+        (d / "comm").write_text(comm + "\n")
+        (d / "cgroup").write_text("0::" + cgroup + "\n")
+        sid = f"00000000-0000-4000-8000-{pid:012d}"
+        (d / "cmdline").write_text(f"{comm}\0--resume\0{sid}\0")
+        if tool:
+            (d / "children").write_text("/bin/bash -c source snapshot.sh && sleep 600\n")
+        transcript = self.projects / f"{sid}.jsonl"
+        transcript.write_text("{}\n")
+        if not fresh:
+            old = datetime.datetime.now().timestamp() - 20 * 60
+            os.utime(transcript, (old, old))
+        return pid
+
+    def active(self, *units):
+        (self.home / "active-units").write_text(" ".join(units) + "\n")
+
+    def run(self):
+        script = Path(__file__).resolve().parent / "carry_swap.sh"
+        r = subprocess.run([str(script), "--dry-run"], capture_output=True, text=True,
+                           env={"HOME": str(self.home), "CARRY_SWAP_PROC": str(self.proc),
+                                "PATH": os.environ["PATH"]})
+        return r.returncode, r.stdout + r.stderr
+
+
+class CarrySwapQuietTest(unittest.TestCase):
+    """carry_swap.sh counts only work a T3 restart cuts: a T3 agent that is working. Agents
+    outside T3's cgroup (watcher card runs and their children, chief-of-staff command runs, the
+    lander, a login session) neither run in T3 nor call it, so they never count."""
+
+    def setUp(self):
+        self.f = self.fixture()
+
+    def fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return SwapFixture(tmp.name)
+
+    def assertQuiet(self):
+        code, out = self.f.run()
+        self.assertEqual(code, 0, out)
+        self.assertIn("fleet quiet", out)
+        self.assertIn("would run", out)
+
+    def assertRefused(self):
+        code, out = self.f.run()
+        self.assertEqual(code, 75, out)
+        self.assertIn("not quiet", out)
+        self.assertNotIn("would run", out)
+        return out
+
+    def test_nothing_running_is_quiet(self):
+        self.assertQuiet()
+
+    def test_idle_command_run_outside_t3_does_not_refuse(self):
+        self.f.agent(CMD_RUN)
+        self.assertQuiet()
+
+    def test_working_agents_outside_t3_do_not_refuse(self):
+        busy = dict(cpu=40, tool=True, fresh=True)
+        self.f.agent(CMD_RUN, **busy)
+        self.f.agent(APP + "cmd-7d25b70ab8384c43ad52f0c07ed189e6-2.scope", **busy)
+        self.f.agent(APP + "taskboard-queue-watcher.service", **busy)
+        self.f.agent(APP + "taskboard-execution-0f3a.service", comm="codex", **busy)
+        self.f.agent("/user.slice/user-1000.slice/session-c23.scope", **busy)
+        self.assertQuiet()
+
+    def test_card_run_unit_and_lander_do_not_refuse(self):
+        self.f.active("taskboard-execution-0f3a.service", "taskboard-land.service")
+        self.assertQuiet()
+
+    def test_idle_t3_agents_do_not_refuse(self):
+        self.f.agent(T3_AGENT, cpu=1)
+        self.f.agent(T3_AGENT, comm="codex")
+        self.assertQuiet()
+
+    def test_one_working_t3_agent_refuses(self):
+        for comm in ("claude", "codex"):
+            for how in (dict(cpu=5), dict(tool=True), dict(fresh=True)):
+                with self.subTest(comm=comm, **how):
+                    self.f = self.fixture()
+                    self.f.agent(CMD_RUN)
+                    pid = self.f.agent(T3_AGENT, comm=comm, **how)
+                    self.assertIn(f"{comm}/{pid}/", self.assertRefused())
+
+
+class SwapGuardTest(unittest.TestCase):
+    """t3_swap_guard.py, the swap unit's ExecCondition: T3's own database must show nothing a
+    restart would cut or land on."""
+
+    STARTED = datetime.datetime(2026, 12, 8, 1, 0, tzinfo=datetime.timezone.utc)
+    SCHEMA = """
+        create table orchestration_v2_projection_threads (thread_id text, title text);
+        create table orchestration_v2_projection_runs (run_id text, thread_id text, status text,
+            requested_at text, completed_at text, payload_json text);
+        create table orchestration_v2_projection_turn_items (run_id text, type text,
+            provider_turn_id text);
+        create table orchestration_v2_projection_run_attempts (attempt_id text, run_id text,
+            status text, provider_turn_id text);
+        create table orchestration_v2_projection_provider_turns (run_attempt_id text);
+        create table orchestration_v2_projection_nodes (run_id text, started_at text);
+        create table orchestration_v2_projection_runtime_requests (status text);
+        create table scheduled_tasks (title text, enabled integer, next_run_at text);
+        insert into orchestration_v2_projection_threads values ('th', 'Assistant');
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.db = sqlite3.connect(root / "statev2.sqlite")
+        self.addCleanup(self.db.close)
+        self.db.executescript(self.SCHEMA)
+        self.log = root / "swap.log"
+        for name, value in (("DB", root / "statev2.sqlite"), ("LOG", self.log),
+                            ("service_start", lambda: self.STARTED)):
+            self.addCleanup(setattr, t3_swap_guard, name, getattr(t3_swap_guard, name))
+            setattr(t3_swap_guard, name, value)
+
+    @staticmethod
+    def iso(when):
+        return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def at(self, minutes):
+        return self.iso(datetime.datetime.now(datetime.timezone.utc)
+                        + datetime.timedelta(minutes=minutes))
+
+    def open_run(self, status="running", requested=None, held=False):
+        """A run with no completed_at; HELD makes it a queued, never-started, itemless one."""
+        payload = {"queueHeld": True, "startedAt": None} if held else {"startedAt": "x"}
+        self.db.execute("insert into orchestration_v2_projection_runs values"
+                        " ('r1', 'th', ?, ?, null, ?)",
+                        (status, requested or self.iso(self.STARTED), json.dumps(payload)))
+        self.db.execute("insert into orchestration_v2_projection_turn_items values"
+                        " ('r1', 'user_message', null)")
+        self.db.execute("insert into orchestration_v2_projection_run_attempts values"
+                        " ('a1', 'r1', 'pending', null)")
+        self.db.commit()
+
+    def task(self, next_run_at, enabled=1):
+        self.db.execute("insert into scheduled_tasks values ('nightly sweep', ?, ?)",
+                        (enabled, next_run_at))
+        self.db.commit()
+
+    def main(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = t3_swap_guard.main(["--once"])
+        self.assertIn("[t3-swap-guard]", out.getvalue())
+        return code
+
+    def assertSafe(self):
+        self.assertEqual(t3_swap_guard.check()[0], [])
+        self.assertEqual(self.main(), 0)
+        self.assertIn("[t3-swap-guard] safe:", self.log.read_text())
+
+    def assertRefused(self, why):
+        self.assertRegex(" | ".join(t3_swap_guard.check()[0]), why)
+        self.assertEqual(self.main(), 1)
+        self.assertRegex(self.log.read_text(), "not safe to restart T3: .*" + why)
+
+    def test_nothing_open_or_due_is_safe(self):
+        self.task(self.at(-5), enabled=0)
+        self.assertSafe()
+
+    def test_open_run_refuses(self):
+        self.open_run()
+        self.assertRefused(r"1 open run\(s\): running in Assistant")
+
+    def test_held_leftover_from_before_t3_started_is_not_counted(self):
+        self.open_run("queued", self.iso(self.STARTED - datetime.timedelta(hours=2)), held=True)
+        self.assertSafe()
+        self.assertIn("not counted, held from before T3's current start: queued in Assistant",
+                      self.log.read_text())
+
+    def test_held_run_requested_after_t3_started_refuses(self):
+        self.open_run("queued", self.iso(self.STARTED + datetime.timedelta(minutes=1)), held=True)
+        self.assertRefused(r"open run\(s\): queued in Assistant")
+
+    def test_queued_run_not_held_refuses(self):
+        self.open_run("queued", self.iso(self.STARTED - datetime.timedelta(hours=2)))
+        self.assertRefused(r"open run\(s\): queued in Assistant")
+
+    def test_pending_runtime_request_refuses(self):
+        self.db.execute("insert into orchestration_v2_projection_runtime_requests values ('pending')")
+        self.db.commit()
+        self.assertRefused(r"1 runtime request\(s\) waiting")
+
+    def test_scheduled_task_inside_the_window_or_overdue_refuses(self):
+        for minutes in (t3_swap_guard.SOON_MIN - 1, -30):
+            with self.subTest(minutes=minutes):
+                self.db.execute("delete from scheduled_tasks")
+                self.task(self.at(minutes))
+                self.assertRefused("scheduled task due within .*: nightly sweep")
+
+    def test_scheduled_task_after_the_window_does_not_refuse(self):
+        # the swap takes about a minute (swap.log), so a task 15 minutes off is no reason to wait
+        self.task(self.at(15))
+        self.assertSafe()
+
+    def test_guard_error_refuses(self):
+        def broken():
+            raise subprocess.CalledProcessError(1, "systemctl")
+        t3_swap_guard.service_start = broken
+        self.assertRefused(r"guard error \(CalledProcessError")
+
+    def test_missing_database_refuses(self):
+        t3_swap_guard.DB = self.log.parent / "absent.sqlite"
+        self.assertRefused("no T3 database at")
 
 
 if __name__ == "__main__":

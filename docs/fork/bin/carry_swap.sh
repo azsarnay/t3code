@@ -9,6 +9,7 @@ set -u
 BUSY_CPU_PCT=3         # a T3 claude above this CPU share over the sample counts as busy
 RECENT_MIN=10          # a T3 claude whose transcript changed within this many minutes counts as busy
 SAMPLE=30
+PROC=${CARRY_SWAP_PROC:-/proc}   # the tests point this at a fake /proc
 LOG=$STATE/swap.log
 DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
 [ -f "$PENDING" ] || exit 0
@@ -20,40 +21,35 @@ exec 9> "$STATE/swap.lock"
 flock -n 9 || { log "another attempt holds the lock"; exit 75; }
 log "attempt start (dry-run=$DRY, V=$V)"
 
-# --- quiet check (from swap_tonight.sh, the 2026-11-13 swap) ---
-busy=()
-exec_units=$(systemctl --user list-units --no-legend --plain --state=active 'taskboard-execution-*' | awk '{print $1}')
-[ -n "$exec_units" ] && busy+=("watcher card run in flight: $(echo $exec_units)")
-systemctl --user is-active -q taskboard-land.service && busy+=("lander running")
-wcg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/taskboard-queue-watcher.service/cgroup.procs
-for p in $(cat "$wcg" 2>/dev/null); do
-  case "$(cat /proc/$p/comm 2>/dev/null)" in claude|codex) busy+=("watcher child $p ($(cat /proc/$p/comm)) running");; esac
-done
-
-# claude/codex outside T3 (owner ticks, cos commands, card runs) are busy; T3 ones only when working.
+# --- quiet check: a T3 restart cuts T3's own agents, so the swap waits while one works ---
+# Agents outside T3's cgroup (watcher card runs and their children, chief-of-staff command runs,
+# the lander) run as their own CLIs and do not call T3 while they run, so they never count.
+# Open T3 runs, waiting requests and due scheduled tasks are the swap unit's ExecCondition,
+# t3_swap_guard.py.
 declare -A t0
-agents=$(pgrep -x 'claude|codex')
-for p in $agents; do t0[$p]=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); done
+agents=()
+for p in $(pgrep -x 'claude|codex'); do
+  [[ $(cat "$PROC/$p/cgroup" 2>/dev/null) == *app-t3code* ]] && agents+=("$p")
+done
+for p in "${agents[@]}"; do t0[$p]=$(awk '{print $14+$15}' "$PROC/$p/stat" 2>/dev/null); done
 sleep "$SAMPLE"
-hz=$(getconf CLK_TCK) nbusy=0 who=()
-for p in $agents; do
-  [ -r /proc/$p/stat ] || continue
-  cg=$(cat /proc/$p/cgroup) comm=$(cat /proc/$p/comm)
-  pct=$(( ($(awk '{print $14+$15}' /proc/$p/stat) - ${t0[$p]:-0}) * 100 / (hz * SAMPLE) ))
+hz=$(getconf CLK_TCK) who=()
+for p in "${agents[@]}"; do
+  [ -r "$PROC/$p/stat" ] || continue
+  cg=$(cat "$PROC/$p/cgroup") comm=$(cat "$PROC/$p/comm")
+  pct=$(( ($(awk '{print $14+$15}' "$PROC/$p/stat") - ${t0[$p]:-0}) * 100 / (hz * SAMPLE) ))
   # A claude waiting on the model or a tool uses no CPU, so also look for a tool shell and a fresh transcript.
   tool=$(ps --ppid "$p" -o args= | grep -c '^/bin/bash -c')
-  sid=$(tr '\0' ' ' < /proc/$p/cmdline | grep -oE -- '--(session-id|resume)[= ][0-9a-f-]{36}' | tail -c 37)
+  sid=$(tr '\0' ' ' < "$PROC/$p/cmdline" | grep -oE -- '--(session-id|resume)[= ][0-9a-f-]{36}' | tail -c 37)
   fresh=0; [ -n "$sid" ] && [ -n "$(find "$HOME/.claude/projects" -maxdepth 2 -name "$sid.jsonl" -mmin -$RECENT_MIN)" ] && fresh=1
   log "agent $comm $p cpu=${pct}% tool=$tool fresh=$fresh cgroup=${cg##*/}"
-  if [[ $cg != *app-t3code* ]] || [ "$pct" -ge "$BUSY_CPU_PCT" ] || [ "$tool" -gt 0 ] || [ "$fresh" = 1 ]; then
-    nbusy=$((nbusy+1)); who+=("$comm/$p/${pct}%/${cg##*/}")
+  if [ "$pct" -ge "$BUSY_CPU_PCT" ] || [ "$tool" -gt 0 ] || [ "$fresh" = 1 ]; then
+    who+=("$comm/$p/${pct}%/${cg##*/}")
   fi
 done
-# one busy agent is allowed, as on 2026-11-13: with none allowed the fleet is never quiet
-[ "$nbusy" -gt 1 ] && busy+=("$nbusy busy agent processes: ${who[*]}")
 
-if [ ${#busy[@]} -gt 0 ]; then log "not quiet: ${busy[*]}"; exit 75; fi
-log "fleet quiet ($nbusy busy agent)"
+if [ ${#who[@]} -gt 0 ]; then log "not quiet: ${#who[@]} working T3 agent(s): ${who[*]}"; exit 75; fi
+log "fleet quiet (${#agents[@]} idle T3 agent(s))"
 
 # --- swap ---
 give_up() {   # this build is not tried again; the next daily build replaces it
