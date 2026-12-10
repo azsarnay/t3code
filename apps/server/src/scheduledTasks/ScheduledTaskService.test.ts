@@ -15,7 +15,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -29,7 +28,6 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -1242,6 +1240,71 @@ it.effect.each([
         assert.equal(stored?.nextRunAt === null, !move.enabled);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("findSettled waits out a dispatch but not a turn that is running", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:test");
+    const sending = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(threadShell(projectId)),
+            sendToThread: () =>
+              Deferred.succeed(sending, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as({} as never),
+              ),
+            getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        id: ScheduledTaskId.make("task:settled"),
+        title: "Standup notes",
+        prompt: "Summarize yesterday",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId,
+        threadId: ThreadId.make("thread:settled"),
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const run = yield* service.runNow({ id: task.id }).pipe(Effect.forkChild);
+      yield* Deferred.await(sending);
+      assert.equal((yield* service.find(task.id))?.lastRunStatus, "dispatching");
+      const settled = yield* service
+        .findSettled(task.id)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(run);
+      const afterDispatch = yield* Fiber.join(settled);
+      assert.equal(afterDispatch?.lastRunStatus, "dispatched");
+      assert.equal(afterDispatch?.runCount, 1);
+      assert.isNotNull(afterDispatch?.nextRunAt);
+
+      // The outcome reconciler marks a started turn running after the completion write.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running' WHERE task_id = ${task.id}`;
+      assert.equal((yield* service.findSettled(task.id))?.lastRunStatus, "running");
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("refuses saving an enabled task above the policy ceiling", () =>
