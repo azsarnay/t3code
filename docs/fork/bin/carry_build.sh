@@ -41,7 +41,7 @@ export PATH="$NODE_DIR/bin:$B/node_modules/.bin:$PATH"
 corepack enable --install-directory "$HOME/scratch/tools/bin" pnpm
 
 step "install"
-$N corepack pnpm@12.14.0 install --frozen-lockfile
+$N corepack pnpm install --frozen-lockfile
 
 step "tests"
 $N vp test run --maxWorkers=2 apps/server/src/persistence/Migrations.test.ts apps/server/src/scheduledTasks \

@@ -32,7 +32,7 @@ from pathlib import Path
 NIGHTLY = "v*-nightly.*"
 # Step 3 of docs/fork/CARRY.md on `carry`; change the two together.
 STEP3 = [
-    "corepack pnpm@12.14.0 install --frozen-lockfile",
+    "corepack pnpm install --frozen-lockfile",
     "vp test run --maxWorkers=2 apps/server/src/persistence/Migrations.test.ts"
     " apps/server/src/scheduledTasks apps/server/src/orchestration-v2/ThreadLaunchService.test.ts"
     " apps/server/src/orchestration-v2/ClaudeAutomaticDelivery.integration.test.ts"
